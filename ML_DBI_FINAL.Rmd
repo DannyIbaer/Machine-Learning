@@ -1,0 +1,563 @@
+---
+title: "ML assignment"
+author: "DANIEL BERNAD IBÁÑEZ"
+date: "2026-02-26"
+output: html_document
+---
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+```
+
+## 1. Carga y preparación de datos
+```{r}
+## Descarga expresión normalizada de GEO (Series Matrix) [web:108]
+gse_id <- "GSE48350"
+gset   <- getGEO(gse_id, GSEMatrix = TRUE)[[1]]
+
+expr_raw <- exprs(gset)                 # genes x muestras
+pheno    <- pData(gset)                 # metadatos
+
+dim(expr_raw)   # ~54675 x 253
+head(colnames(pheno))
+
+```
+
+### Data cleaning
+```{r}
+pheno <- pData(gset)
+
+diag_vec <- dplyr::case_when(
+  grepl("Alzheimer|Alzheimer's|AD", pheno$source_name_ch1, ignore.case = TRUE) ~ "AD",
+  grepl("control|normal",           pheno$source_name_ch1, ignore.case = TRUE) ~ "Control",
+  TRUE ~ NA_character_
+)
+
+pheno_clean <- data.frame(
+  sample_id  = rownames(pheno),
+  diag       = factor(diag_vec, levels = c("Control", "AD")),
+  age        = as.numeric(pheno[["age (yrs):ch1"]]),
+  region     = factor(pheno[["brain region:ch1"]]),
+  sex        = factor(pheno[["gender:ch1"]]),
+  braak      = factor(pheno[["braak stage:ch1"]]),
+  apoe       = pheno[["apoe genotype:ch1"]],
+  mmse       = as.numeric(pheno[["mmse:ch1"]]),
+  individual = pheno[["individual:ch1"]]
+)
+
+# Extrae TODO después de los dos puntos, luego separa número y letra
+individual_raw <- sub("^.*: (.*)$", "\\1", pheno[["individual:ch1"]])
+
+# Separa primer elemento (número) y resto (letra)
+split_raw <- str_split_fixed(individual_raw, ",", 2)
+pheno_clean$ind_id <- trimws(split_raw[,1])  # "14", "16-07", "35"
+pheno_clean$id_group  <- trimws(split_raw[,2])  # "C", "AA"
+
+# Quita columna individual (ya tienes id_number e id_group)
+pheno_clean$individual <- NULL
+
+# Cambia NA en diag por "Control" 
+pheno_clean$diag[is.na(pheno_clean$diag)] <- "Control"
+
+# Convierte a factor con niveles correctos
+pheno_clean$diag <- factor(pheno_clean$diag, levels = c("Control", "AD"))
+
+pheno_clean$region <- as.character(pheno_clean$region)
+
+# Unifica "postcentral gyrus" y "post-central gyrus" → "postcentral gyrus"
+pheno_clean$region[grepl("post-central", pheno_clean$region)] <- "postcentral gyrus"
+
+# Vuelve a factor
+pheno_clean$region <- factor(pheno_clean$region)
+
+```
+
+```{r}
+## Normaliza a lower case para matching
+pheno_clean$region <- tolower(as.character(pheno_clean$region))
+
+## Si quieres TODAS las regiones (no filtrar):
+keep_idx <- TRUE  # Todas las muestras
+# O si quieres solo ciertas regiones:
+# keep_idx <- grepl("hippocampus|frontal", pheno_clean$region)
+
+pheno_sub <- pheno_clean[keep_idx, ]
+expr_sub  <- expr_raw[, keep_idx]
+
+dim(expr_sub)
+table(pheno_sub$region, pheno_sub$diag)
+
+```
+
+### Annotation
+```{r}
+## Mapear probes a genes simbol (hgu133plus2) [web:112]
+probe2symbol <- AnnotationDbi::select(hgu133plus2.db,
+                                      keys = rownames(expr_sub),
+                                      columns = c("SYMBOL"),
+                                      keytype = "PROBEID")
+
+probe2symbol <- probe2symbol %>% filter(!is.na(SYMBOL))
+
+## Colapsar probes a símbolo de gen (mediana por gen)
+expr_df <- expr_sub[probe2symbol$PROBEID, ]
+rownames(expr_df) <- probe2symbol$SYMBOL
+
+## varias probes por gen -> colapsar
+expr_gene <- rowsum(expr_df, group = rownames(expr_df))  # suma, puedes dividir luego
+
+## log2 y filtrado de baja varianza
+expr_log <- log2(expr_gene + 1)
+vars     <- apply(expr_log, 1, var)
+expr_filt <- expr_log[vars > quantile(vars, 0.5), ]      # top 50% varianza
+dim(expr_filt)
+
+```
+
+### Training and test sets
+```{r}
+## Expresión log2
+expr_log <- log2(expr_gene + 1)
+
+## Data frame completo
+dat_full <- t(expr_log) %>% as.data.frame()
+dat_full$diag   <- pheno_sub$diag
+dat_full$region <- pheno_sub$region
+dat_full$age    <- pheno_sub$age
+dat_full$sex    <- pheno_sub$sex
+
+library(caret)
+
+# Split estratificado por clase (Control/AD) sobre muestras
+set.seed(123)
+idx_train <- createDataPartition(dat_full$diag, p = 0.8, list = FALSE)
+
+train_df <- dat_full[idx_train, ]
+test_df  <- dat_full[-idx_train, ]
+
+# Filtrado por varianza solo en train
+vars_train <- apply(
+  train_df[, !colnames(train_df) %in% c("diag","region","age","sex")],
+  2,
+  var
+)
+keep_genes <- names(vars_train[vars_train > quantile(vars_train, 0.5)])
+
+# Conjunto final
+train_all <- train_df[, c(keep_genes, "diag","region","age","sex")]
+test_all  <- test_df[,  c(keep_genes, "diag","region","age","sex")]
+
+# Top 300 genes
+top300_genes <- names(sort(vars_train, decreasing = TRUE))[1:300]
+train_top300 <- train_all[, c(top300_genes, "diag","region","age","sex")]
+test_top300  <- test_all[,  c(top300_genes, "diag","region","age","sex")]
+
+# Revisar proporciones
+table(train_all$diag)
+table(test_all$diag)
+```
+
+
+## Descriptive Statistics
+```{r}
+# Resumen de edad por diagnóstico
+train_df %>% 
+  group_by(diag) %>% 
+  summarise(
+    n      = n(),
+    edad_media = mean(age, na.rm = TRUE),
+    sd_edad    = sd(age, na.rm = TRUE),
+    edad_min   = min(age, na.rm = TRUE),
+    edad_max   = max(age, na.rm = TRUE)
+  )
+
+# Boxplot edad vs diagnóstico
+ggplot(train_df, aes(x = diag, y = age, fill = diag)) +
+  geom_boxplot(alpha = 0.7) +
+  theme_minimal() +
+  labs(title = "Distribución de la edad por diagnóstico", x = "", y = "Edad (años)") +
+  guides(fill = "none")
+
+# Distribución de región y sexo por diagnóstico
+table_region_diag <- table(train_df$region, train_df$diag)
+table_sex_diag    <- table(train_df$sex,    train_df$diag)
+
+table_region_diag
+table_sex_diag
+
+# Barplots
+ggplot(train_df, aes(x = region, fill = diag)) +
+  geom_bar(position = "fill") +
+  theme_minimal() +
+  coord_flip() +
+  labs(title = "Proporción de diagnóstico por región", y = "Proporción", x = "Región")
+
+ggplot(train_df, aes(x = sex, fill = diag)) +
+  geom_bar(position = "fill") +
+  theme_minimal() +
+  labs(title = "Proporción de diagnóstico por sexo", y = "Proporción", x = "Sexo")
+```
+
+### Detecting outliers
+```{r}
+# Matriz numérica para PCA (solo genes + edad)
+X_train <- train_df %>% 
+  dplyr::select(-diag, -region, -sex)
+
+X_test  <- test_df %>% 
+  dplyr::select(-diag, -region, -sex)
+
+# PCA
+pca_res <- prcomp(X_train, center = TRUE, scale. = TRUE)
+
+pca_df <- data.frame(
+  PC1    = pca_res$x[, 1],
+  PC2    = pca_res$x[, 2],
+  diag   = train_df$diag,
+  region = train_df$region
+)
+
+# Distancia radial en PC1–PC2 para marcar posibles outliers
+pca_df$radial_dist <- sqrt(pca_df$PC1^2 + pca_df$PC2^2)
+thr_out <- quantile(pca_df$radial_dist, 0.99)
+pca_df$outlier <- pca_df$radial_dist > thr_out
+
+# Figura: PCA por diagnóstico + outliers
+ggplot(pca_df, aes(PC1, PC2, color = diag, shape = region)) +
+  geom_point(size = 2, alpha = 0.8) +
+  geom_point(
+    data = subset(pca_df, outlier),
+    aes(PC1, PC2),
+    color = "black", size = 3, shape = 1, stroke = 1
+  ) +
+  theme_minimal() +
+  labs(
+    title = "PCA (PC1 vs PC2)",
+    subtitle = "Black circle = possible outlier "
+  )
+
+# (Opcional) UMAP si quieres otra proyección no lineal
+set.seed(123)
+umap_res <- umap::umap(X_train)
+umap_df <- data.frame(
+  UMAP1  = umap_res$layout[, 1],
+  UMAP2  = umap_res$layout[, 2],
+  diag   = train_df$diag,
+  region = train_df$region
+)
+
+ggplot(umap_df, aes(UMAP1, UMAP2, color = diag, shape = region)) +
+  geom_point(size = 2, alpha = 0.8) +
+  theme_minimal() +
+  labs(title = "UMAP")
+
+```
+
+## Processing Transcriptomic Data (limma)
+```{r}
+# Extraer nombres de muestras del train
+train_samples <- rownames(train_df)
+
+# Subsetear expresión log2 original
+expr_train <- expr_log[, train_samples]
+
+# Diseño
+design <- model.matrix(~ diag, data = train_df)
+
+# limma
+fit <- lmFit(expr_train, design)
+fit <- eBayes(fit)
+
+deg <- topTable(
+  fit,
+  coef = 2,
+  number = Inf,
+  adjust.method = "BH"
+)
+
+res_tbl <- deg %>%
+  rownames_to_column("gene") %>%
+  mutate(
+    neg_log10_p = -log10(adj.P.Val),
+    sig = adj.P.Val < 0.05
+  )
+
+ggplot(res_tbl,
+       aes(x = logFC,
+           y = neg_log10_p,
+           color = sig)) +
+  geom_point(alpha = 0.6, size = 1) +
+  theme_minimal() +
+  scale_color_manual(values = c("grey70", "red")) +
+  labs(
+    title = "Volcano plot limma (AD vs Control)",
+    x = "log2 Fold Change (AD vs Control)",
+    y = "-log10(FDR)",
+    color = "FDR < 0.05"
+  )
+```
+
+```{r}
+deg_df <- as.data.frame(deg)
+
+ord <- order(deg_df$adj.P.Val)
+
+top300_deg <- deg_df[ord[1:300], ]
+
+genes_top300 <- rownames(top300_deg)
+```
+
+```{r}
+# Extract genes of interest (e.g., top200 by limma)
+genes_fc <- genes_top300
+
+# Subset expression log2 counts
+expr_top <- expr_log[genes_fc, ]  # genes x samples
+
+# Get sample indices
+ctrl_idx <- which(pheno_sub$diag == "Control")
+ad_idx   <- which(pheno_sub$diag == "AD")
+
+# Compute mean of controls
+mean_ctrl <- rowMeans(expr_top[, ctrl_idx])
+
+# Compute log2 fold-change per sample relative to mean Control
+# FC = sample - mean(Control) in log2 scale
+log2fc_mat <- sweep(expr_top, 1, mean_ctrl, "-")  # genes x samples
+
+# Transpose to samples x genes
+log2fc_df <- as.data.frame(t(log2fc_mat))
+
+# Add phenotype columns
+log2fc_df$diag   <- pheno_sub$diag
+log2fc_df$region <- pheno_sub$region
+log2fc_df$age    <- pheno_sub$age
+log2fc_df$sex    <- pheno_sub$sex
+```
+
+
+## Machine Learning
+
+### Data prep
+```{r}
+## Matriz base (sin log2) restringida a los genes filtrados por varianza
+expr_base <- expr_gene[rownames(expr_filt), ]    # genes x muestras
+dat_base  <- as.data.frame(t(expr_base))        # muestras x genes
+
+# Agregar columnas de fenotipo
+dat_base$diag   <- pheno_sub$diag
+dat_base$region <- pheno_sub$region
+dat_base$age    <- pheno_sub$age
+dat_base$sex    <- pheno_sub$sex
+
+# ----------------------------
+# Separar train/test usando los mismos ids que antes
+# ----------------------------
+idx_train <- rownames(dat_base) %in% rownames(train_df)
+
+train_all <- dat_base[idx_train, ]
+test_all  <- dat_base[!idx_train, ]
+
+# ----------------------------
+# Selección top 300 genes por limma (ya tienes genes_top300)
+# ----------------------------
+
+# Genes top de limma que también están en train_all
+top300_genes_use <- intersect(genes_top300, colnames(train_all))
+
+# Subset para train/test
+train_top300 <- train_all[, c(top300_genes_use, "diag", "region", "sex", "age")]
+test_top300  <- test_all[,  c(top300_genes_use, "diag", "region", "sex", "age")]
+
+# Comprobar
+length(top300_genes_use)  # cuántos genes quedaron realmente
+
+# ----------------------------
+# Control de entrenamiento caret
+# ----------------------------
+ctrl_clf <- trainControl(
+  method = "repeatedcv",
+  number = 5,
+  repeats = 3,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+# Asegurar que el nivel positivo es "AD"
+train_all$diag      <- relevel(train_all$diag, ref = "AD")
+train_top300$diag   <- relevel(train_top300$diag, ref = "AD")
+```
+
+```{r}
+set.seed(123)
+
+# ----------------------------
+# Datasets
+# ----------------------------
+# train_all / test_all = todos los genes filtrados
+# train_top300 / test_top300 = top 300 genes limma
+
+x_train_all <- as.matrix(train_all[, !colnames(train_all) %in% c("diag", "region", "sex", "age")])
+x_train_top300 <- as.matrix(train_top300[, !colnames(train_top300) %in% c("diag", "region", "sex", "age")])
+
+x_test_all <- as.matrix(test_all[, !colnames(test_all) %in% c("diag", "region", "sex", "age")])
+x_test_top300 <- as.matrix(test_top300[, !colnames(test_top300) %in% c("diag", "region", "sex", "age")])
+
+y_train_all    <- train_all$diag
+y_train_top300 <- train_top300$diag
+
+y_test_all     <- test_all$diag
+y_test_top300  <- test_top300$diag
+
+# Asegurar nivel positivo
+y_train_all    <- relevel(y_train_all, ref = "AD")
+y_train_top300 <- relevel(y_train_top300, ref = "AD")
+
+# ----------------------------
+# Función de métricas
+# ----------------------------
+metricas_clf <- function(modelo, newdata, y_true) {
+  prob_AD <- predict(modelo, newdata = newdata, type = "prob")[, "AD"]
+  pred    <- factor(ifelse(prob_AD > 0.5, "AD", "Control"),
+                    levels = levels(y_true))
+  
+  cm <- caret::confusionMatrix(pred, y_true, positive = "AD")
+  roc_obj <- pROC::roc(y_true, prob_AD, levels = rev(levels(y_true)))
+  
+  data.frame(
+    Accuracy    = cm$overall["Accuracy"],
+    Kappa       = cm$overall["Kappa"],
+    Sensitivity = cm$byClass["Sensitivity"],
+    Specificity = cm$byClass["Specificity"],
+    AUC         = as.numeric(pROC::auc(roc_obj))
+  )
+}
+
+# ----------------------------
+# Logistic Regression (glmnet)
+# ----------------------------
+logit_all <- train(
+  x = x_train_all, y = y_train_all,
+  method = "glmnet", family = "binomial",
+  metric = "ROC", trControl = ctrl_clf, tuneLength = 10
+)
+
+logit_top300 <- train(
+  x = x_train_top300, y = y_train_top300,
+  method = "glmnet", family = "binomial",
+  metric = "ROC", trControl = ctrl_clf, tuneLength = 10
+)
+
+# ----------------------------
+# ️SVM Radial
+# ----------------------------
+svm_all <- train(
+  x = x_train_all, y = y_train_all,
+  method = "svmRadial",
+  preProcess = c("center","scale"),
+  metric = "ROC",
+  trControl = ctrl_clf,
+  tuneLength = 5
+)
+
+svm_top300 <- train(
+  x = x_train_top300, y = y_train_top300,
+  method = "svmRadial",
+  preProcess = c("center","scale"),
+  metric = "ROC",
+  trControl = ctrl_clf,
+  tuneLength = 5
+)
+
+# ----------------------------
+#  Random Forest
+# ----------------------------
+rf_all <- train(
+  x = x_train_all, y = y_train_all,
+  method = "rf",
+  metric = "ROC",
+  trControl = ctrl_clf,
+  tuneLength = 3
+)
+
+rf_top300 <- train(
+  x = x_train_top300, y = y_train_top300,
+  method = "rf",
+  metric = "ROC",
+  trControl = ctrl_clf,
+  tuneLength = 3
+)
+
+```
+
+```{r}
+
+# ----------------------------
+# Evaluación en test
+# ----------------------------
+met_logit_all    <- metricas_clf(logit_all, x_test_all, y_test_all)
+met_logit_top300 <- metricas_clf(logit_top300, x_test_top300, y_test_top300)
+met_svm_all      <- metricas_clf(svm_all, x_test_all, y_test_all)
+met_svm_top300   <- metricas_clf(svm_top300, x_test_top300, y_test_top300)
+met_rf_all       <- metricas_clf(rf_all, x_test_all, y_test_all)
+met_rf_top300    <- metricas_clf(rf_top300, x_test_top300, y_test_top300)
+
+# Combinar resultados
+met_clf <- bind_rows(
+  mutate(met_logit_all, Modelo = "Logit", Datos = "All"),
+  mutate(met_logit_top300, Modelo = "Logit", Datos = "Top300"),
+  mutate(met_svm_all,      Modelo = "SVM",   Datos = "All"),
+  mutate(met_svm_top300,   Modelo = "SVM",   Datos = "Top300"),
+  mutate(met_rf_all,       Modelo = "RF",    Datos = "All"),
+  mutate(met_rf_top300,    Modelo = "RF",    Datos = "Top300")
+)
+
+met_clf
+
+# ----------------------------
+# Gráfico AUC por modelo y dataset
+# ----------------------------
+ggplot(met_clf, aes(x = Modelo, y = AUC, fill = Datos)) +
+  geom_col(position = position_dodge()) +
+  theme_minimal() +
+  ylim(0,1) +
+  labs(title = "AUC by model and data type",
+       y = "AUC", x = "Model")
+```
+```{r}
+# -----------------------------
+# Feature Importance
+# -----------------------------
+library(dplyr)
+
+# Random Forest
+rf_imp_df <- varImp(rf_top300)$importance
+rf_top_genes <- rownames(rf_imp_df)[order(rf_imp_df$Overall, decreasing = TRUE)][1:5]
+
+# SVM
+svm_imp_df <- varImp(svm_top300)$importance
+# Para SVM con clases binarias, calcular promedio de importancia entre clases si no hay Overall
+if(!"Overall" %in% colnames(svm_imp_df)) {
+  svm_imp_df$Overall <- rowMeans(svm_imp_df)
+}
+svm_top_genes <- rownames(svm_imp_df)[order(svm_imp_df$Overall, decreasing = TRUE)][1:5]
+
+# Logit (glmnet)
+logit_imp_df <- varImp(logit_top300)$importance
+if(!"Overall" %in% colnames(logit_imp_df)) {
+  logit_imp_df$Overall <- rowMeans(logit_imp_df)
+}
+logit_top_genes <- rownames(logit_imp_df)[order(logit_imp_df$Overall, decreasing = TRUE)][1:5]
+
+# Mostrar top genes
+rf_top_genes
+svm_top_genes
+logit_top_genes
+```
+```{r}
+# CORRECTO: plot(varImp(rftop300), top=15)
+plot(varImp(rf_top300), top=15, main="Top 15 Genes - Random Forest")
+```
+
